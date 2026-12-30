@@ -1,0 +1,16 @@
+dist/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.vdf
+*.mod
+*.wav
+*.dmp
+*.rpt
+*.log
+TrainStudioHybrid_Backup/
+depot_1467459/
+.vs/
+bin/
+obj/
