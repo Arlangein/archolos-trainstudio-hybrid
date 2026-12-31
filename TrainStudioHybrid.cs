@@ -4,12 +4,17 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
+
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace TrainStudioHybrid {
     sealed class Entry {
@@ -182,6 +187,66 @@ namespace TrainStudioHybrid {
         static string GameRoot(string data){return Directory.GetParent(data).FullName;}
         static void ValidateRoot(string data){if(!File.Exists(System.IO.Path.Combine(GameRoot(data),"System","Gothic2.exe"))||!File.Exists(System.IO.Path.Combine(data,"KM_ScriptsRU.mod")))throw new IOException("Выберите папку установленного Архолоса.");}
         static string Record(string path){return Sha(path)+"\t"+System.IO.Path.GetFileName(path);}
+        public enum InstallState { NotInstalled, Installed, Incomplete }
+        public static InstallState Inspect(string game,Action<string> log) {
+            if(String.IsNullOrWhiteSpace(game))throw new IOException("Сначала выберите папку игры.");
+            string data=Data(game);ValidateRoot(data);
+            string root=GameRoot(data), uninstall=System.IO.Path.Combine(root,Uninstaller), restore=System.IO.Path.Combine(root,RestoreFolder);
+            var active=new HashSet<string>(Directory.GetFiles(data).Where(OurFile).Select(System.IO.Path.GetFileName),StringComparer.OrdinalIgnoreCase);
+            bool any=active.Count!=0||File.Exists(uninstall)||Directory.Exists(uninstall)||Directory.Exists(restore)||File.Exists(restore);
+            if(!any)return InstallState.NotInstalled;
+            string manifest=System.IO.Path.Combine(restore,"manifest.tsv");
+            if(!File.Exists(manifest)||!File.Exists(System.IO.Path.Combine(restore,"originals.tsv"))||!File.Exists(uninstall)){log("Не хватает журнала установки или деинсталлятора.");return InstallState.Incomplete;}
+            var names=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach(string line in File.ReadAllLines(manifest)){
+                string[] fields=line.Split('\t');
+                if(fields.Length!=2||!Regex.IsMatch(fields[0],@"^[0-9A-F]{64}$")||System.IO.Path.GetFileName(fields[1])!=fields[1]||!names.Add(fields[1])){log("Некорректный журнал установки.");return InstallState.Incomplete;}
+                bool voice=OurFile(fields[1]);
+                if(!voice&&!fields[1].Equals(Uninstaller,StringComparison.OrdinalIgnoreCase)){log("Неизвестный файл в журнале.");return InstallState.Incomplete;}
+                string path=System.IO.Path.Combine(voice?data:root,fields[1]);
+                if(!File.Exists(path)){log("Не найден файл: "+fields[1]);return InstallState.Incomplete;}
+                log("Проверка SHA-256: "+fields[1]);
+                if(Sha(path)!=fields[0]){log("Контрольная сумма не совпала: "+fields[1]);return InstallState.Incomplete;}
+            }
+            if(!names.Contains(Uninstaller)||active.Count==0||!active.SetEquals(names.Where(OurFile))){log("Состав голосовых архивов не совпал с журналом.");return InstallState.Incomplete;}
+            return InstallState.Installed;
+        }
+        // An authorized release can contain the seven byte-identical source archives as individual assets.
+        // No unofficial source URL is hardcoded; a user must supply an authorized GitHub release.
+        public static string GitHubAssetBase(string input){
+            string url=(input??"").Trim().TrimEnd('/');
+            var m=Regex.Match(url,@"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/(?:tag|download)/([A-Za-z0-9_.-]+)$",RegexOptions.CultureInvariant);
+            if(!m.Success||m.Groups.Cast<Group>().Skip(1).Any(g=>g.Value=="."||g.Value==".."))throw new ArgumentException("Укажите URL релиза GitHub: https://github.com/OWNER/REPO/releases/tag/TAG");
+            return "https://github.com/"+m.Groups[1].Value+"/"+m.Groups[2].Value+"/releases/download/"+m.Groups[3].Value+"/";
+        }
+        public static string DownloadAuthorizedSource(string release,Action<string> log){
+            string assetBase=GitHubAssetBase(release);
+            string cache=System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"TrainStudioHybrid","source-1.2.11");
+            Directory.CreateDirectory(cache);
+            ServicePointManager.SecurityProtocol=(SecurityProtocolType)3072;
+            for(int i=0;i<7;i++){
+                string name=i==0?"KM_ScriptsRU.mod":"KM_Speech"+i+"RU.mod";
+                string hash=i==0?SourceSHA:SourceSpeechSHA[i-1];
+                string file=System.IO.Path.Combine(cache,name);
+                if(File.Exists(file)&&Sha(file)==hash){log("Уже загружен и проверен: "+name);continue;}
+                string temp=file+"."+Guid.NewGuid().ToString("N")+".part";
+                try{
+                    log("Загрузка "+(i+1)+" из 7: "+name);
+                    var req=(HttpWebRequest)WebRequest.Create(assetBase+name);
+                    req.UserAgent="TrainStudioHybrid/1.0.1";req.Timeout=60000;req.ReadWriteTimeout=60000;
+                    using(var response=(HttpWebResponse)req.GetResponse())using(var stream=response.GetResponseStream())using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)){
+                        if(response.ResponseUri.Scheme!="https")throw new IOException("Перенаправление на незащищённое соединение.");
+                        long total=0;var buffer=new byte[1024*1024];int count;
+                        while((count=stream.Read(buffer,0,buffer.Length))>0){total+=count;if(total>2L*1024*1024*1024)throw new IOException("Размер архива превышает допустимый предел.");output.Write(buffer,0,count);}
+                        if(response.ContentLength>=0&&total!=response.ContentLength)throw new IOException("Загрузка прервана.");
+                    }
+                    if(Sha(temp)!=hash)throw new InvalidDataException("Скачанный файл не совпадает с оригиналом 1.2.11: "+name);
+                    if(File.Exists(file))File.Delete(file);
+                    File.Move(temp,file);log("SHA-256 совпала: "+name);
+                } finally {if(File.Exists(temp))File.Delete(temp);}
+            }
+            return cache;
+        }
         static void NoOverwrite(string data) {
             string root=GameRoot(data), uninstall=System.IO.Path.Combine(root,Uninstaller), restore=System.IO.Path.Combine(root,RestoreFolder);
             if(Directory.GetFiles(data).Any(OurFile)||File.Exists(uninstall)||Directory.Exists(uninstall)||Directory.Exists(restore)||File.Exists(restore))throw new IOException("Найдены файлы предыдущей установки. Сначала удалите её через "+Uninstaller+". Ни один существующий файл не будет перезаписан.");
@@ -192,7 +257,7 @@ namespace TrainStudioHybrid {
             files=files.OrderBy(e=>e.Name,StringComparer.OrdinalIgnoreCase).ToList();long payload=296+80L*(files.Count+4),size=payload+files.Sum(x=>x.Size);
             if(size>Int32.MaxValue)throw new IOException("Том превышает ограничение движка 2 ГиБ.");
             using(var f=new FileStream(output,FileMode.CreateNew,FileAccess.Write,FileShare.None,1024*1024))using(var b=new BinaryWriter(f)) {
-                byte[] label=Enumerable.Repeat((byte)26,256).ToArray();byte[] comment=Encoding.ASCII.GetBytes("Local Train Studio speech overlay, Archolos 2.0.4 - generated from user's official depot");Buffer.BlockCopy(comment,0,label,0,comment.Length);b.Write(label);b.Write(Encoding.ASCII.GetBytes("PSVDSC_V2.00\n\r\n\r"));b.Write((uint)(files.Count+4));b.Write((uint)files.Count);b.Write(((2100u-1980u)<<25)|(1u<<21)|(1u<<16));b.Write((uint)size);b.Write(296u);b.Write(80u);
+                byte[] label=Enumerable.Repeat((byte)26,256).ToArray();byte[] comment=Encoding.ASCII.GetBytes("Local Train Studio speech overlay, Archolos 2.0.4 - generated from verified source");Buffer.BlockCopy(comment,0,label,0,comment.Length);b.Write(label);b.Write(Encoding.ASCII.GetBytes("PSVDSC_V2.00\n\r\n\r"));b.Write((uint)(files.Count+4));b.Write((uint)files.Count);b.Write(((2100u-1980u)<<25)|(1u<<21)|(1u<<16));b.Write((uint)size);b.Write(296u);b.Write(80u);
                 // _WORK/DATA/SOUND/SPEECH, same virtual location as the stock 2.0.4 speech.
                 EntryWrite(b,"_WORK",1,0,0xC0000000);EntryWrite(b,"DATA",2,0,0xC0000000);EntryWrite(b,"SOUND",3,0,0xC0000000);EntryWrite(b,"SPEECH",4,0,0xC0000000);
                 long off=payload;for(int i=0;i<files.Count;i++){Entry e=files[i];EntryWrite(b,e.Name.ToUpperInvariant(),(uint)off,(uint)e.Size,i==files.Count-1?0x40000000u:0u);off+=e.Size;}
@@ -275,25 +340,63 @@ namespace TrainStudioHybrid {
         public static string AutoSource(){return SteamLibraries().Select(p=>System.IO.Path.Combine(p,"steamapps","content","app_1467450","depot_1467459")).FirstOrDefault(p=>File.Exists(System.IO.Path.Combine(p,"Data","KM_Speech6RU.mod")))??"";}
     }
     sealed class InstallerForm : Form {
-        readonly TextBox game=new TextBox(),source=new TextBox(),log=new TextBox();readonly Button analyze=new Button(),install=new Button(),remove=new Button(),steam=new Button();readonly Label status=new Label();bool busy;
+        readonly TextBox game=new TextBox(),source=new TextBox(),log=new TextBox();
+        readonly Button analyze=new Button(),install=new Button(),remove=new Button(),download=new Button(),finish=new Button();
+        readonly Label status=new Label();bool busy;
         readonly List<Button> browse=new List<Button>();Plan plan;
-        public InstallerForm(){Text="Архолос 2.0.4 — Train Studio";StartPosition=FormStartPosition.CenterScreen;Size=new Size(880,650);MinimumSize=new Size(770,530);Font=new Font("Segoe UI",10f);BackColor=Color.FromArgb(245,245,242);
-            var table=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(24),ColumnCount=3,RowCount=11};table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,190));table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,110));for(int i=0;i<10;i++)table.RowStyles.Add(new RowStyle(SizeType.AutoSize));table.RowStyles.Add(new RowStyle(SizeType.Percent,100));Controls.Add(table);
-            var headline=new Label{Text="Оригинальная озвучка Train Studio",AutoSize=true,Font=new Font("Segoe UI Semibold",19f),ForeColor=Color.FromArgb(35,47,45),Margin=new Padding(0,0,0,8)};table.Controls.Add(headline,0,0);table.SetColumnSpan(headline,3);
-            var desc=new Label{Text="Старые неизменённые диалоги — на русском. Новые и изменённые — на польском. Без нейросетевых голосов и замены скриптов.",AutoSize=true,MaximumSize=new Size(760,0),Margin=new Padding(0,0,0,20)};table.Controls.Add(desc,0,1);table.SetColumnSpan(desc,3);
-            AddPath(table,2,"Архолос 2.0.4",game);AddPath(table,3,"Депо Train Studio 1.2.11",source);game.Text=Hybrid.AutoGame();source.Text=Hybrid.AutoSource();
-            steam.Text="Как получить старое депо";steam.AutoSize=true;steam.Click+=(s,e)=>{Clipboard.SetText(Hybrid.DepotCommand);MessageBox.Show("В буфер обмена скопирована команда Steam.\n\n1. Откройте steam://open/console в браузере или вручную через Win+R.\n2. Вставьте в консоль Steam скопированную команду и нажмите Enter.\n3. После Depot download complete выберите папку depot_1467459.\n\nУстановленная игра останется на 2.0.4.","Официальные файлы Steam",MessageBoxButtons.OK,MessageBoxIcon.Information);};table.Controls.Add(steam,1,4);table.SetColumnSpan(steam,2);
-            var row=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,Margin=new Padding(0,15,0,10)};analyze.Text="Проверить";install.Text="Установить";remove.Text="Удалить озвучку";foreach(Button b in new[]{analyze,install,remove}){b.AutoSize=true;b.Padding=new Padding(10,4,10,4);row.Controls.Add(b);}table.Controls.Add(row,0,5);table.SetColumnSpan(row,3);
-            status.AutoSize=true;status.Text="Выберите папки и нажмите «Проверить».";table.Controls.Add(status,0,6);table.SetColumnSpan(status,3);
-            log.Multiline=true;log.ReadOnly=true;log.ScrollBars=ScrollBars.Vertical;log.Dock=DockStyle.Fill;log.BackColor=Color.White;log.Font=new Font("Segoe UI",10);log.MinimumSize=new Size(0,210);table.Controls.Add(log,0,10);table.SetColumnSpan(log,3);
-            game.TextChanged+=(s,e)=>ResetPlan();source.TextChanged+=(s,e)=>ResetPlan();analyze.Click+=async(s,e)=>await RunCheck(false);install.Click+=async(s,e)=>await RunCheck(true);remove.Click+=async(s,e)=>{if(MessageBox.Show("Удалить только созданные этим установщиком голосовые VDF?",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes){string path=game.Text;await Run(()=>Hybrid.Remove(path,Log),"Озвучка удалена");}};install.Enabled=false;
+        static readonly Color Red=Color.DarkRed, Green=Color.DarkGreen, Warning=Color.DarkOrange, Neutral=Color.FromArgb(35,47,45);
+        public InstallerForm(){Text="Архолос 2.0.4 — Train Studio Hybrid 1.0.1";StartPosition=FormStartPosition.CenterScreen;Size=new Size(880,650);MinimumSize=new Size(770,570);Font=new Font("Segoe UI",10f);BackColor=Color.FromArgb(245,245,242);
+            var table=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(24),ColumnCount=3,RowCount=9};
+            table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,190));table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));table.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute,110));
+            for(int i=0;i<7;i++)table.RowStyles.Add(new RowStyle(SizeType.AutoSize));table.RowStyles.Add(new RowStyle(SizeType.Percent,100));table.RowStyles.Add(new RowStyle(SizeType.AutoSize));Controls.Add(table);
+            var headline=new Label{Text="Оригинальная озвучка Train Studio",AutoSize=true,Font=new Font("Segoe UI Semibold",19f),ForeColor=Neutral,Margin=new Padding(0,0,0,8)};table.Controls.Add(headline,0,0);table.SetColumnSpan(headline,3);
+            var desc=new Label{Text="Старые неизменённые диалоги — на русском. Новые и изменённые — на польском. Без замены скриптов.",AutoSize=true,MaximumSize=new Size(760,0),Margin=new Padding(0,0,0,20)};table.Controls.Add(desc,0,1);table.SetColumnSpan(desc,3);
+            AddPath(table,2,"Архолос 2.0.4",game);AddPath(table,3,"Архивы Train Studio 1.2.11",source);game.Text=Hybrid.AutoGame();
+            download.Text="Загрузить с GitHub…";download.AutoSize=true;download.Click+=async(s,e)=>await Download();table.Controls.Add(download,1,4);table.SetColumnSpan(download,2);
+            var row=new FlowLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,Margin=new Padding(0,15,0,10)};analyze.Text="Проверить";install.Text="Установить";remove.Text="Удалить озвучку";
+            foreach(Button b in new[]{analyze,install,remove}){b.AutoSize=true;b.Padding=new Padding(10,4,10,4);row.Controls.Add(b);}table.Controls.Add(row,0,5);table.SetColumnSpan(row,3);
+            status.AutoSize=true;status.Font=new Font("Segoe UI Semibold",11f);SetStatus("Выберите игру и нажмите «Проверить».",Neutral);table.Controls.Add(status,0,6);table.SetColumnSpan(status,3);
+            log.Multiline=true;log.ReadOnly=true;log.ScrollBars=ScrollBars.Vertical;log.Dock=DockStyle.Fill;log.BackColor=Color.White;log.Font=new Font("Segoe UI",10);table.Controls.Add(log,0,7);table.SetColumnSpan(log,3);
+            finish.Text="Завершить";finish.AutoSize=true;finish.Padding=new Padding(12,5,12,5);finish.Anchor=AnchorStyles.Right;finish.Margin=new Padding(0,12,0,0);finish.Click+=(s,e)=>Close();table.Controls.Add(finish,0,8);table.SetColumnSpan(finish,3);
+            game.TextChanged+=(s,e)=>ResetPlan();source.TextChanged+=(s,e)=>ResetPlan();analyze.Click+=async(s,e)=>await RunCheck(false);install.Click+=async(s,e)=>await RunCheck(true);
+            remove.Click+=async(s,e)=>{if(MessageBox.Show("Удалить только созданные этим установщиком голосовые VDF?",Text,MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes){string path=game.Text;plan=null;await Run(()=>Hybrid.Remove(path,Log),()=>SetStatus("Мод не установлен — озвучка удалена.",Red));}};
+            install.Enabled=false;remove.Enabled=false;
             FormClosing+=(s,e)=>{if(busy){e.Cancel=true;MessageBox.Show("Дождитесь завершения операции.");}};
         }
         void AddPath(TableLayoutPanel t,int r,string title,TextBox box){t.Controls.Add(new Label{Text=title,AutoSize=true,Anchor=AnchorStyles.Left,Margin=new Padding(0,8,5,8)},0,r);box.Dock=DockStyle.Fill;box.Margin=new Padding(0,5,6,5);t.Controls.Add(box,1,r);var btn=new Button{Text="Обзор...",Dock=DockStyle.Fill,Margin=new Padding(0,5,0,5)};btn.Click+=(s,e)=>{using(var d=new FolderBrowserDialog()){if(Directory.Exists(box.Text))d.SelectedPath=box.Text;d.Description=title;if(d.ShowDialog()==DialogResult.OK)box.Text=d.SelectedPath;}};browse.Add(btn);t.Controls.Add(btn,2,r);}
-        void ResetPlan(){plan=null;if(!busy){install.Enabled=false;status.Text="Пути изменены. Нажмите «Проверить».";}}
+        void SetStatus(string text,Color color){status.Text=text;status.ForeColor=color;}
+        void ResetPlan(){plan=null;if(!busy){install.Enabled=remove.Enabled=false;SetStatus("Пути изменены. Нажмите «Проверить».",Neutral);}}
         void Log(string text){if(InvokeRequired){Invoke(new Action<string>(Log),text);return;}log.AppendText(text.Replace("\n",Environment.NewLine)+Environment.NewLine+Environment.NewLine);}
-        async Task Run(Action work,string success){busy=true;analyze.Enabled=install.Enabled=remove.Enabled=steam.Enabled=game.Enabled=source.Enabled=false;foreach(var b in browse)b.Enabled=false;status.Text="Выполняется...";try{await Task.Run(work);status.Text=success;}catch(Exception ex){status.Text="Операция остановлена";Log("ОШИБКА: "+ex.Message);MessageBox.Show(ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);}finally{busy=false;analyze.Enabled=remove.Enabled=steam.Enabled=game.Enabled=source.Enabled=true;foreach(var b in browse)b.Enabled=true;install.Enabled=plan!=null&&plan.Conflicts.Count==0;}}
-        async Task RunCheck(bool doInstall){if(String.IsNullOrWhiteSpace(game.Text)||String.IsNullOrWhiteSpace(source.Text)){MessageBox.Show("Укажите папку текущей игры и старого депо.");return;}string g=game.Text,s=source.Text;Plan candidate=null;log.Clear();plan=null;await Run(()=>{candidate=Hybrid.Analyze(g,s,Log);plan=candidate;if(doInstall)Hybrid.Install(candidate,Log);},doInstall?"Готово. Запустите игру.":"Проверка завершена. Можно установить.");}
+        async Task Run(Action work,Action success){busy=true;analyze.Enabled=install.Enabled=remove.Enabled=download.Enabled=game.Enabled=source.Enabled=finish.Enabled=false;foreach(var b in browse)b.Enabled=false;SetStatus("Выполняется...",Neutral);try{await Task.Run(work);success();}catch(Exception ex){plan=null;SetStatus("Операция остановлена",Warning);Log("ОШИБКА: "+ex.Message);MessageBox.Show(ex.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning);}finally{busy=false;analyze.Enabled=download.Enabled=game.Enabled=source.Enabled=finish.Enabled=true;foreach(var b in browse)b.Enabled=true;install.Enabled=plan!=null&&plan.Conflicts.Count==0;}}
+        async Task RunCheck(bool doInstall){
+            if(String.IsNullOrWhiteSpace(game.Text)){MessageBox.Show("Укажите папку текущей игры.");return;}
+            string g=game.Text,s=source.Text;Plan candidate=null;Hybrid.InstallState state=Hybrid.InstallState.NotInstalled;log.Clear();plan=null;
+            await Run(()=>{
+                state=Hybrid.Inspect(g,Log);
+                if(state!=Hybrid.InstallState.NotInstalled)return;
+                if(String.IsNullOrWhiteSpace(s)){Log("Выберите локальную папку архивов или загрузите их из разрешённого GitHub-релиза.");return;}
+                candidate=Hybrid.Analyze(g,s,Log);
+                if(doInstall){Hybrid.Install(candidate,Log);state=Hybrid.Inspect(g,Log);candidate=null;}
+            },()=>{
+                plan=candidate;remove.Enabled=state!=Hybrid.InstallState.NotInstalled;
+                if(state==Hybrid.InstallState.Installed){SetStatus("Мод уже установлен.",Green);Log("Все файлы установки совпадают с журналом.");}
+                else if(state==Hybrid.InstallState.Incomplete){SetStatus("Мод установлен не полностью или повреждён.",Warning);Log("Повторная установка заблокирована. Проверьте журнал или удалите мод.");}
+                else if(candidate!=null&&candidate.Conflicts.Count==0)SetStatus("Мод не установлен — можно установить.",Red);
+                else SetStatus("Мод не установлен.",Red);
+            });
+        }
+        async Task Download(){
+            string url;
+            using(var dialog=new Form{Text="Источник озвучки GitHub",Size=new Size(660,200),StartPosition=FormStartPosition.CenterParent,FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false}){
+                var layout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(14),ColumnCount=1,RowCount=3};dialog.Controls.Add(layout);
+                layout.Controls.Add(new Label{Text="Введите ссылку на релиз, разрешённый авторами озвучки.\nНужны семь оригинальных архивов версии 1.2.11. По умолчанию зеркало не задано.",AutoSize=true});
+                var input=new TextBox{Dock=DockStyle.Fill};layout.Controls.Add(input);
+                var ok=new Button{Text="Загрузить",AutoSize=true,DialogResult=DialogResult.OK,Anchor=AnchorStyles.Right};layout.Controls.Add(ok);dialog.AcceptButton=ok;
+                if(dialog.ShowDialog(this)!=DialogResult.OK)return;url=input.Text;
+            }
+            string downloaded=null;plan=null;log.Clear();
+            await Run(()=>downloaded=Hybrid.DownloadAuthorizedSource(url,Log),()=>{source.Text=downloaded;SetStatus("Архивы загружены и проверены. Нажмите «Проверить».",Neutral);});
+        }
     }
     static class Program {
         static int StartUninstaller(){
@@ -307,6 +410,6 @@ namespace TrainStudioHybrid {
                 var log=new StringBuilder();Hybrid.Remove(root,s=>log.AppendLine(s));MessageBox.Show(log.ToString(),"Train Studio удалён",MessageBoxButtons.OK,MessageBoxIcon.Information);return 0;
             }catch(Exception e){MessageBox.Show(e.Message,"Удаление остановлено",MessageBoxButtons.OK,MessageBoxIcon.Warning);return 1;}
         }
-        [STAThread] static int Main(string[] args){try{if(args.Length>0){if(args[0]=="--analyze"&&args.Length==3){var p=Hybrid.Analyze(args[1],args[2],Console.WriteLine);return p.Conflicts.Count>0?2:0;}if(args[0]=="--install"&&args.Length==3){Hybrid.Install(Hybrid.Analyze(args[1],args[2],Console.WriteLine),Console.WriteLine);return 0;}if(args[0]=="--remove"&&args.Length==2){Hybrid.Remove(args[1],Console.WriteLine);return 0;}if(args[0]=="--uninstall-worker"&&args.Length==3)return UninstallWorker(args[1],args[2]);Console.Error.WriteLine("Usage: --analyze GAME SOURCE | --install GAME SOURCE | --remove GAME");return 2;}Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);if(System.IO.Path.GetFileName(Application.ExecutablePath).Equals(Hybrid.Uninstaller,StringComparison.OrdinalIgnoreCase))return StartUninstaller();Application.Run(new InstallerForm());return 0;}catch(Exception ex){Console.Error.WriteLine(ex.Message);if(args.Length==0)MessageBox.Show(ex.Message,"Train Studio",MessageBoxButtons.OK,MessageBoxIcon.Warning);return 1;}}
+        [STAThread] static int Main(string[] args){try{if(args.Length>0){if(args[0]=="--analyze"&&args.Length==3){var p=Hybrid.Analyze(args[1],args[2],Console.WriteLine);return p.Conflicts.Count>0?2:0;}if(args[0]=="--install"&&args.Length==3){Hybrid.Install(Hybrid.Analyze(args[1],args[2],Console.WriteLine),Console.WriteLine);return 0;}if(args[0]=="--status"&&args.Length==2){var state=Hybrid.Inspect(args[1],Console.WriteLine);Console.WriteLine(state);return state==Hybrid.InstallState.Incomplete?2:0;}if(args[0]=="--remove"&&args.Length==2){Hybrid.Remove(args[1],Console.WriteLine);return 0;}if(args[0]=="--uninstall-worker"&&args.Length==3)return UninstallWorker(args[1],args[2]);Console.Error.WriteLine("Usage: --analyze GAME SOURCE | --install GAME SOURCE | --status GAME | --remove GAME");return 2;}Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);if(System.IO.Path.GetFileName(Application.ExecutablePath).Equals(Hybrid.Uninstaller,StringComparison.OrdinalIgnoreCase))return StartUninstaller();Application.Run(new InstallerForm());return 0;}catch(Exception ex){Console.Error.WriteLine(ex.Message);if(args.Length==0)MessageBox.Show(ex.Message,"Train Studio",MessageBoxButtons.OK,MessageBoxIcon.Warning);return 1;}}
     }
 }
