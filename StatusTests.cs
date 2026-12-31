@@ -29,9 +29,10 @@ internal static class StatusTests {
             Action<string> log=s=>{};
             Check(Hybrid.Inspect(root,log)==Hybrid.InstallState.NotInstalled,"clean game: not installed");
             Application.EnableVisualStyles();
-            using(var form=new InstallerForm()){
+            using(var form=new InstallerForm((g,l)=>{})){
                 Field<TextBox>(form,"game").Text=root;Field<TextBox>(form,"source").Text="";
-                CheckForm(form,Color.DarkRed,"Мод не установлен.");
+                CheckForm(form,Color.DarkRed,"Мод не установлен — можно установить.");
+                Check(Field<Button>(form,"install").Enabled,"GUI install enabled with automatic source");
                 var finish=Field<Button>(form,"finish");Check(finish.Text=="Завершить"&&finish.Anchor==AnchorStyles.Right&&finish.Enabled,"GUI finish button");
             }
             string voice=Path.Combine(data,Hybrid.Prefix+"01.vdf"),uninstall=Path.Combine(root,Hybrid.Uninstaller);
@@ -41,7 +42,7 @@ internal static class StatusTests {
             string manifest=Path.Combine(backup,"manifest.tsv");
             File.WriteAllLines(manifest,new[]{Hybrid.Sha(voice)+"\t"+Path.GetFileName(voice),Hybrid.Sha(uninstall)+"\t"+Path.GetFileName(uninstall)});
             Check(Hybrid.Inspect(root,log)==Hybrid.InstallState.Installed,"valid manifest and exact hashes: installed");
-            using(var form=new InstallerForm()){
+            using(var form=new InstallerForm((g,l)=>{throw new Exception("Already-installed check must not request source or online validation");})){
                 Field<TextBox>(form,"game").Text=root;Field<TextBox>(form,"source").Text="";
                 CheckForm(form,Color.DarkGreen,"Мод уже установлен.");
                 Check(!Field<Button>(form,"install").Enabled,"GUI install disabled when already installed");
